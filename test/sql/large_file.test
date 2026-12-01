@@ -1,0 +1,159 @@
+# name: test/sql/large_file.test
+# description: a PBF file large enough to span many output chunks
+# group: [sql]
+
+require osmium
+
+# manhattan.osm.pbf is an extract of Manhattan, NYC generated with SliceOSM.
+# Expected values come from test/fingerprint.py, which uses pyosmium.
+
+query TTI
+SELECT kind, type, count(*) FROM osmium_read('test/data/manhattan.osm.pbf') GROUP BY ALL ORDER BY ALL;
+----
+area	relation	1903
+area	way	80907
+line	way	144852
+node	node	914617
+relation	relation	4371
+
+# Each fingerprint is the md5 of one line per element; see test/fingerprint.py
+# for the format.
+
+query T
+SELECT md5(string_agg(line, chr(10) ORDER BY line)) FROM (
+    SELECT DISTINCT type || ':' || id || ':' || array_to_string(list_sort(list_transform(map_entries(tags), lambda e: e.key || '=' || e.value)), ';') AS line
+    FROM osmium_read('test/data/manhattan.osm.pbf')
+);
+----
+c23a22f5608218be86f61eccfd625bf1
+
+query T
+SELECT md5(string_agg(line, chr(10) ORDER BY line)) FROM (
+    SELECT DISTINCT concat_ws(':', type, id, coalesce(version::VARCHAR, 'NULL'), coalesce(changeset::VARCHAR, 'NULL'), coalesce(uid::VARCHAR, 'NULL'), coalesce(username, 'NULL'), coalesce(epoch(timestamp)::BIGINT::VARCHAR, 'NULL')) AS line
+    FROM osmium_read('test/data/manhattan.osm.pbf')
+);
+----
+3c726e2e2d1d83d2fce766ec07c67bfd
+
+query T
+SELECT md5(string_agg(line, chr(10) ORDER BY line)) FROM (
+    SELECT id || ':' || array_to_string(list_transform(range(1, len(refs) + 1), lambda i: ref_types[i] || refs[i] || '@' || ref_roles[i]), ',') AS line
+    FROM osmium_read('test/data/manhattan.osm.pbf') WHERE kind = 'relation'
+);
+----
+d5b7dda1b711ab352d0cf96dc1050d4e
+
+query T
+SELECT md5(string_agg(line, chr(10) ORDER BY line)) FROM (
+    SELECT id || ':' || ST_AsText(geometry) AS line
+    FROM osmium_read('test/data/manhattan.osm.pbf') WHERE kind = 'node'
+);
+----
+e0b1aea6817fe09cda5cc06fe8044520
+
+query T
+SELECT md5(string_agg(line, chr(10) ORDER BY line)) FROM (
+    SELECT id || ':' || ST_AsText(geometry) AS line
+    FROM osmium_read('test/data/manhattan.osm.pbf') WHERE kind = 'line' AND geometry IS NOT NULL
+);
+----
+6b480c99d95a25fc2364b8157eca898f
+
+query T
+SELECT md5(string_agg(line, chr(10) ORDER BY line)) FROM (
+    SELECT id || ':' || ST_AsText(geometry) AS line
+    FROM osmium_read('test/data/manhattan.osm.pbf') WHERE kind = 'area' AND type = 'way' AND geometry IS NOT NULL
+);
+----
+a134c62b8ba1873d6483c9585c6226d1
+
+# The member lists of every relation row line up with each other.
+query I
+SELECT count(*) FROM osmium_read('test/data/manhattan.osm.pbf')
+WHERE kind = 'relation' AND NOT (len(refs) = len(ref_roles) AND len(refs) = len(ref_types));
+----
+0
+
+# Some multipolygons can't be assembled (because the extract cut off some of
+# their members, or because they're invalid), so they're emitted with NULL
+# geometry.
+query II
+SELECT count(*), count(geometry) FROM osmium_read('test/data/manhattan.osm.pbf') WHERE kind = 'area' AND type = 'relation';
+----
+1903	1875
+
+# Pushed-down filters give the same rows as equivalent filters which aren't
+# pushed down (and are evaluated by DuckDB instead). Each pair of queries is
+# compared in both directions with EXCEPT.
+
+statement ok
+CREATE MACRO rows_of(kinds, key) AS TABLE
+    SELECT kind, type, id, tags::VARCHAR AS tags, ST_AsText(geometry) AS wkt, refs, version
+    FROM osmium_read('test/data/manhattan.osm.pbf')
+    WHERE list_contains(kinds, lower(kind)) AND map_contains(tags, key);
+
+query I
+SELECT count(*) FROM (
+    (SELECT * FROM rows_of(['area'], 'building')
+     EXCEPT
+     SELECT kind, type, id, tags::VARCHAR, ST_AsText(geometry), refs, version
+     FROM osmium_read('test/data/manhattan.osm.pbf')
+     WHERE kind = 'area' AND tags['building'] IS NOT NULL)
+    UNION ALL
+    (SELECT kind, type, id, tags::VARCHAR, ST_AsText(geometry), refs, version
+     FROM osmium_read('test/data/manhattan.osm.pbf')
+     WHERE kind = 'area' AND tags['building'] IS NOT NULL
+     EXCEPT
+     SELECT * FROM rows_of(['area'], 'building'))
+);
+----
+0
+
+query I
+SELECT count(*) FROM rows_of(['area'], 'building');
+----
+46535
+
+query I
+SELECT count(*) FROM (
+    (SELECT * FROM rows_of(['node', 'line'], 'highway')
+     EXCEPT
+     SELECT kind, type, id, tags::VARCHAR, ST_AsText(geometry), refs, version
+     FROM osmium_read('test/data/manhattan.osm.pbf')
+     WHERE kind IN ('node', 'line') AND tags['highway'] IS NOT NULL)
+    UNION ALL
+    (SELECT kind, type, id, tags::VARCHAR, ST_AsText(geometry), refs, version
+     FROM osmium_read('test/data/manhattan.osm.pbf')
+     WHERE kind IN ('node', 'line') AND tags['highway'] IS NOT NULL
+     EXCEPT
+     SELECT * FROM rows_of(['node', 'line'], 'highway'))
+);
+----
+0
+
+query I
+SELECT count(*) FROM rows_of(['node', 'line'], 'highway');
+----
+84726
+
+query I
+SELECT count(*) FROM (
+    (SELECT * FROM rows_of(['relation', 'area'], 'type')
+     EXCEPT
+     SELECT kind, type, id, tags::VARCHAR, ST_AsText(geometry), refs, version
+     FROM osmium_read('test/data/manhattan.osm.pbf')
+     WHERE (kind = 'relation' OR kind = 'area') AND tags['type'] IS NOT NULL)
+    UNION ALL
+    (SELECT kind, type, id, tags::VARCHAR, ST_AsText(geometry), refs, version
+     FROM osmium_read('test/data/manhattan.osm.pbf')
+     WHERE (kind = 'relation' OR kind = 'area') AND tags['type'] IS NOT NULL
+     EXCEPT
+     SELECT * FROM rows_of(['relation', 'area'], 'type'))
+);
+----
+0
+
+query I
+SELECT count(*) FROM rows_of(['relation', 'area'], 'type');
+----
+6275
