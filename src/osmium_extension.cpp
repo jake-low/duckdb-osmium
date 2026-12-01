@@ -8,9 +8,7 @@
 #include "duckdb/common/serializer/serializer.hpp"
 #include "duckdb/common/types/data_chunk.hpp"
 #include "duckdb/common/types/geometry.hpp"
-#include "duckdb/common/vector/list_vector.hpp"
-#include "duckdb/common/vector/map_vector.hpp"
-#include "duckdb/common/vector/string_vector.hpp"
+#include "duckdb/common/vector/vector_writer.hpp"
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/main/config.hpp"
 #include "duckdb/parser/expression/constant_expression.hpp"
@@ -1597,239 +1595,213 @@ static duckdb::unique_ptr<duckdb::GlobalTableFunctionState> OsmInitGlobal(duckdb
 	return state;
 }
 
-static void OsmScan(duckdb::ClientContext &context, duckdb::TableFunctionInput &data, duckdb::DataChunk &output) {
-	auto &state = data.global_state->Cast<OsmGlobalState>();
-
-	if (state.exhausted && state.batch_offset >= state.current_batch.size()) {
-		output.SetChildCardinality(0);
+// Read from the file until the batch holds at least `target` unconsumed rows, or
+// the file is exhausted.
+static void FillBatch(duckdb::ClientContext &context, OsmGlobalState &state, idx_t target) {
+	auto &batch = state.current_batch;
+	if (state.exhausted || batch.size() - state.batch_offset >= target) {
 		return;
 	}
 
-	int kind_out = state.col_out[COL_KIND];
-	int type_out = state.col_out[COL_TYPE];
-	int id_out = state.col_out[COL_ID];
-	int tags_out = state.col_out[COL_TAGS];
-	int geom_out = state.col_out[COL_GEOMETRY];
-	int refs_out = state.col_out[COL_REFS];
-	int roles_out = state.col_out[COL_REF_ROLES];
-	int types_out = state.col_out[COL_REF_TYPES];
-	int version_out = state.col_out[COL_VERSION];
-	int ts_out = state.col_out[COL_TIMESTAMP];
-	int changeset_out = state.col_out[COL_CHANGESET];
-	int uid_out = state.col_out[COL_UID];
-	int username_out = state.col_out[COL_USERNAME];
+	// drop the rows that have already been emitted
+	batch.erase(batch.begin(), batch.begin() + static_cast<std::ptrdiff_t>(state.batch_offset));
+	state.batch_offset = 0;
 
-	idx_t tags_offset = 0;
-	idx_t refs_offset = 0;
-	idx_t ref_roles_offset = 0;
-	idx_t ref_types_offset = 0;
+	while (!state.exhausted && batch.size() < target) {
+		context.InterruptCheck();
 
-	idx_t count = 0;
-	idx_t capacity = STANDARD_VECTOR_SIZE;
-
-	while (count < capacity) {
-		if (state.batch_offset >= state.current_batch.size()) {
-			// current batch is consumed so produce another one
-			state.current_batch.clear();
-			state.batch_offset = 0;
-
-			if (state.exhausted) {
-				break;
-			}
-
-			context.InterruptCheck();
-
-			osmium::memory::Buffer buffer = state.reader->read();
-			if (!buffer) {
-				state.reader->close();
-				state.exhausted = true;
-				// Emit NULL-geometry area rows for multipolygon/boundary relations
-				// that were never assembled, either because member ways were missing
-				// from the file or because the relation had no way members at all.
-				if (state.mp_manager) {
-					state.mp_manager->for_each_incomplete_relation(
-					    [&state](const osmium::relations::RelationHandle &handle) {
-						    state.current_batch.push_back(MakeRelationAreaRow(state, *handle));
-					    });
-				}
-				if (state.current_batch.empty()) {
-					break;
-				}
-			} else {
-				ProcessBuffer(state, buffer);
-				if (state.current_batch.empty()) {
-					continue;
-				}
-			}
+		osmium::memory::Buffer buffer = state.reader->read();
+		if (buffer) {
+			ProcessBuffer(state, buffer);
+			continue;
 		}
 
-		while (count < capacity && state.batch_offset < state.current_batch.size()) {
-			auto &row = state.current_batch[state.batch_offset++];
-
-			if (kind_out >= 0) {
-				auto &vec = output.data[kind_out];
-				duckdb::FlatVector::GetDataMutable<duckdb::string_t>(vec)[count] =
-				    duckdb::StringVector::AddString(vec, KIND_NAMES[row.kind]);
-			}
-
-			if (type_out >= 0) {
-				auto &vec = output.data[type_out];
-				duckdb::FlatVector::GetDataMutable<duckdb::string_t>(vec)[count] =
-				    duckdb::StringVector::AddString(vec, TYPE_NAMES[row.type]);
-			}
-
-			if (id_out >= 0) {
-				duckdb::FlatVector::GetDataMutable<int64_t>(output.data[id_out])[count] = row.id;
-			}
-
-			if (tags_out >= 0) {
-				auto &tags_vec = output.data[tags_out];
-				auto &tags_keys = duckdb::MapVector::GetKeys(tags_vec);
-				auto &tags_values = duckdb::MapVector::GetValues(tags_vec);
-
-				idx_t num_tags = row.tags.size();
-				duckdb::ListVector::Reserve(tags_vec, tags_offset + num_tags);
-				auto tags_list_data = duckdb::FlatVector::GetDataMutable<duckdb::list_entry_t>(tags_vec);
-				tags_list_data[count].offset = tags_offset;
-				tags_list_data[count].length = num_tags;
-				for (idx_t i = 0; i < num_tags; i++) {
-					duckdb::FlatVector::GetDataMutable<duckdb::string_t>(tags_keys)[tags_offset + i] =
-					    duckdb::StringVector::AddString(tags_keys, row.tags[i].first);
-					duckdb::FlatVector::GetDataMutable<duckdb::string_t>(tags_values)[tags_offset + i] =
-					    duckdb::StringVector::AddString(tags_values, row.tags[i].second);
-				}
-				tags_offset += num_tags;
-				duckdb::ListVector::SetListSize(tags_vec, tags_offset);
-			}
-
-			if (geom_out >= 0) {
-				auto &vec = output.data[geom_out];
-				if (row.geometry.empty()) {
-					duckdb::FlatVector::SetNull(vec, count, true);
-				} else {
-					// CAREFUL: don't write this string_t into vec directly. It points at
-					// row.geometry, which is freed when the batch is refilled, possibly
-					// before this chunk is finished. FromBinary is safe because it copies
-					// the data into vec's string heap.
-					duckdb::string_t wkb(row.geometry.data(), row.geometry.size());
-					duckdb::string_t geom;
-					duckdb::Geometry::FromBinary(wkb, geom, duckdb::StringVector::GetStringHeap(vec), true);
-					duckdb::FlatVector::GetDataMutable<duckdb::string_t>(vec)[count] = geom;
-				}
-			}
-
-			if (version_out >= 0) {
-				auto &vec = output.data[version_out];
-				if (row.version == 0) {
-					duckdb::FlatVector::SetNull(vec, count, true);
-				} else {
-					duckdb::FlatVector::GetDataMutable<uint32_t>(vec)[count] = row.version;
-				}
-			}
-
-			if (ts_out >= 0) {
-				auto &vec = output.data[ts_out];
-				if (row.timestamp_seconds == 0) {
-					duckdb::FlatVector::SetNull(vec, count, true);
-				} else {
-					duckdb::FlatVector::GetDataMutable<duckdb::timestamp_t>(vec)[count] =
-					    duckdb::timestamp_t(row.timestamp_seconds * 1000000LL);
-				}
-			}
-
-			if (changeset_out >= 0) {
-				auto &vec = output.data[changeset_out];
-				if (row.changeset == 0) {
-					duckdb::FlatVector::SetNull(vec, count, true);
-				} else {
-					duckdb::FlatVector::GetDataMutable<uint32_t>(vec)[count] = row.changeset;
-				}
-			}
-
-			if (uid_out >= 0) {
-				auto &vec = output.data[uid_out];
-				if (row.uid == 0) {
-					duckdb::FlatVector::SetNull(vec, count, true);
-				} else {
-					duckdb::FlatVector::GetDataMutable<uint32_t>(vec)[count] = row.uid;
-				}
-			}
-
-			if (username_out >= 0) {
-				auto &vec = output.data[username_out];
-				if (row.username.empty()) {
-					duckdb::FlatVector::SetNull(vec, count, true);
-				} else {
-					duckdb::FlatVector::GetDataMutable<duckdb::string_t>(vec)[count] =
-					    duckdb::StringVector::AddString(vec, row.username);
-				}
-			}
-
-			if (refs_out >= 0) {
-				auto &vec = output.data[refs_out];
-				if (row.kind != KIND_RELATION) {
-					duckdb::FlatVector::SetNull(vec, count, true);
-				} else {
-					auto &refs_child = duckdb::ListVector::GetChildMutable(vec);
-					idx_t num_refs = row.refs.size();
-					duckdb::ListVector::Reserve(vec, refs_offset + num_refs);
-					auto refs_list_data = duckdb::FlatVector::GetDataMutable<duckdb::list_entry_t>(vec);
-					refs_list_data[count].offset = refs_offset;
-					refs_list_data[count].length = num_refs;
-					auto refs_data = duckdb::FlatVector::GetDataMutable<int64_t>(refs_child);
-					for (idx_t i = 0; i < num_refs; i++) {
-						refs_data[refs_offset + i] = row.refs[i];
-					}
-					refs_offset += num_refs;
-					duckdb::ListVector::SetListSize(vec, refs_offset);
-				}
-			}
-
-			if (roles_out >= 0) {
-				auto &vec = output.data[roles_out];
-				if (row.kind != KIND_RELATION) {
-					duckdb::FlatVector::SetNull(vec, count, true);
-				} else {
-					auto &child = duckdb::ListVector::GetChildMutable(vec);
-					idx_t num = row.ref_roles.size();
-					duckdb::ListVector::Reserve(vec, ref_roles_offset + num);
-					auto list_data = duckdb::FlatVector::GetDataMutable<duckdb::list_entry_t>(vec);
-					list_data[count].offset = ref_roles_offset;
-					list_data[count].length = num;
-					for (idx_t i = 0; i < num; i++) {
-						duckdb::FlatVector::GetDataMutable<duckdb::string_t>(child)[ref_roles_offset + i] =
-						    duckdb::StringVector::AddString(child, row.ref_roles[i]);
-					}
-					ref_roles_offset += num;
-					duckdb::ListVector::SetListSize(vec, ref_roles_offset);
-				}
-			}
-
-			if (types_out >= 0) {
-				auto &vec = output.data[types_out];
-				if (row.kind != KIND_RELATION) {
-					duckdb::FlatVector::SetNull(vec, count, true);
-				} else {
-					auto &child = duckdb::ListVector::GetChildMutable(vec);
-					idx_t num = row.ref_types.size();
-					duckdb::ListVector::Reserve(vec, ref_types_offset + num);
-					auto list_data = duckdb::FlatVector::GetDataMutable<duckdb::list_entry_t>(vec);
-					list_data[count].offset = ref_types_offset;
-					list_data[count].length = num;
-					for (idx_t i = 0; i < num; i++) {
-						duckdb::FlatVector::GetDataMutable<duckdb::string_t>(child)[ref_types_offset + i] =
-						    duckdb::StringVector::AddString(child, TYPE_NAMES[row.ref_types[i]]);
-					}
-					ref_types_offset += num;
-					duckdb::ListVector::SetListSize(vec, ref_types_offset);
-				}
-			}
-
-			count++;
+		state.reader->close();
+		state.exhausted = true;
+		// Emit NULL-geometry area rows for multipolygon/boundary relations
+		// that were never assembled, either because member ways were missing
+		// from the file or because the relation had no way members at all.
+		if (state.mp_manager) {
+			state.mp_manager->for_each_incomplete_relation([&state](const osmium::relations::RelationHandle &handle) {
+				state.current_batch.push_back(MakeRelationAreaRow(state, *handle));
+			});
 		}
 	}
+}
 
-	output.SetChildCardinality(count);
+static duckdb::string_t AsStringT(const std::string &s) {
+	return duckdb::string_t(s.data(), static_cast<uint32_t>(s.size()));
+}
+
+// Write a metadata field, where zero means the field is absent from the file.
+template <typename T>
+static void WriteOptional(duckdb::VectorWriter<T> &writer, T value) {
+	if (value == 0) {
+		writer.WriteNull();
+	} else {
+		writer.WriteValue(value);
+	}
+}
+
+static void WriteColumn(idx_t col, duckdb::Vector &vec, const OsmRow *rows, idx_t count) {
+	switch (col) {
+	case COL_KIND: {
+		auto writer = duckdb::FlatVector::Writer<duckdb::string_t>(vec, count);
+		for (idx_t i = 0; i < count; i++) {
+			writer.WriteValue(KIND_NAMES[rows[i].kind]);
+		}
+		break;
+	}
+	case COL_TYPE: {
+		auto writer = duckdb::FlatVector::Writer<duckdb::string_t>(vec, count);
+		for (idx_t i = 0; i < count; i++) {
+			writer.WriteValue(TYPE_NAMES[rows[i].type]);
+		}
+		break;
+	}
+	case COL_ID: {
+		auto writer = duckdb::FlatVector::Writer<int64_t>(vec, count);
+		for (idx_t i = 0; i < count; i++) {
+			writer.WriteValue(rows[i].id);
+		}
+		break;
+	}
+	case COL_TAGS: {
+		using TagEntry = duckdb::VectorStructType<duckdb::string_t, duckdb::string_t>;
+		auto writer = duckdb::FlatVector::Writer<duckdb::VectorListType<TagEntry>>(vec, count);
+		for (idx_t i = 0; i < count; i++) {
+			auto tag = rows[i].tags.begin();
+			for (auto &entry : writer.WriteList(rows[i].tags.size())) {
+				entry.WriteValue([&](auto &key, auto &value) {
+					key.WriteValue(AsStringT(tag->first));
+					value.WriteValue(AsStringT(tag->second));
+				});
+				++tag;
+			}
+		}
+		break;
+	}
+	case COL_GEOMETRY: {
+		auto writer = duckdb::FlatVector::Writer<duckdb::string_t>(vec, count);
+		for (idx_t i = 0; i < count; i++) {
+			if (rows[i].geometry.empty()) {
+				writer.WriteNull();
+				continue;
+			}
+			// FromBinary copies the geometry into the vector's heap, so it's safe
+			// to write a reference to the result even though rows[i] will be freed
+			// when the batch is refilled.
+			duckdb::string_t geom;
+			duckdb::Geometry::FromBinary(AsStringT(rows[i].geometry), geom, writer.GetHeap(), true);
+			writer.WriteStringRef(geom);
+		}
+		break;
+	}
+	case COL_VERSION: {
+		auto writer = duckdb::FlatVector::Writer<uint32_t>(vec, count);
+		for (idx_t i = 0; i < count; i++) {
+			WriteOptional(writer, rows[i].version);
+		}
+		break;
+	}
+	case COL_TIMESTAMP: {
+		auto writer = duckdb::FlatVector::Writer<duckdb::timestamp_tz_t>(vec, count);
+		for (idx_t i = 0; i < count; i++) {
+			if (rows[i].timestamp_seconds == 0) {
+				writer.WriteNull();
+			} else {
+				writer.WriteValue(duckdb::timestamp_tz_t(rows[i].timestamp_seconds * 1000000LL));
+			}
+		}
+		break;
+	}
+	case COL_CHANGESET: {
+		auto writer = duckdb::FlatVector::Writer<uint32_t>(vec, count);
+		for (idx_t i = 0; i < count; i++) {
+			WriteOptional(writer, rows[i].changeset);
+		}
+		break;
+	}
+	case COL_UID: {
+		auto writer = duckdb::FlatVector::Writer<uint32_t>(vec, count);
+		for (idx_t i = 0; i < count; i++) {
+			WriteOptional(writer, rows[i].uid);
+		}
+		break;
+	}
+	case COL_USERNAME: {
+		auto writer = duckdb::FlatVector::Writer<duckdb::string_t>(vec, count);
+		for (idx_t i = 0; i < count; i++) {
+			if (rows[i].username.empty()) {
+				writer.WriteNull();
+			} else {
+				writer.WriteValue(AsStringT(rows[i].username));
+			}
+		}
+		break;
+	}
+	case COL_REFS: {
+		auto writer = duckdb::FlatVector::Writer<duckdb::VectorListType<int64_t>>(vec, count);
+		for (idx_t i = 0; i < count; i++) {
+			if (rows[i].kind != KIND_RELATION) {
+				writer.WriteNull();
+				continue;
+			}
+			auto ref = rows[i].refs.begin();
+			for (auto &child : writer.WriteList(rows[i].refs.size())) {
+				child.WriteValue(*ref++);
+			}
+		}
+		break;
+	}
+	case COL_REF_ROLES: {
+		auto writer = duckdb::FlatVector::Writer<duckdb::VectorListType<duckdb::string_t>>(vec, count);
+		for (idx_t i = 0; i < count; i++) {
+			if (rows[i].kind != KIND_RELATION) {
+				writer.WriteNull();
+				continue;
+			}
+			auto role = rows[i].ref_roles.begin();
+			for (auto &child : writer.WriteList(rows[i].ref_roles.size())) {
+				child.WriteValue(AsStringT(*role++));
+			}
+		}
+		break;
+	}
+	case COL_REF_TYPES: {
+		auto writer = duckdb::FlatVector::Writer<duckdb::VectorListType<duckdb::string_t>>(vec, count);
+		for (idx_t i = 0; i < count; i++) {
+			if (rows[i].kind != KIND_RELATION) {
+				writer.WriteNull();
+				continue;
+			}
+			auto type = rows[i].ref_types.begin();
+			for (auto &child : writer.WriteList(rows[i].ref_types.size())) {
+				child.WriteValue(TYPE_NAMES[*type++]);
+			}
+		}
+		break;
+	}
+	default:
+		throw duckdb::InternalException("osmium: unexpected column index %llu", col);
+	}
+}
+
+static void OsmScan(duckdb::ClientContext &context, duckdb::TableFunctionInput &data, duckdb::DataChunk &output) {
+	auto &state = data.global_state->Cast<OsmGlobalState>();
+
+	FillBatch(context, state, STANDARD_VECTOR_SIZE);
+	const auto count = std::min<idx_t>(STANDARD_VECTOR_SIZE, state.current_batch.size() - state.batch_offset);
+	const auto *rows = state.current_batch.data() + state.batch_offset;
+
+	for (idx_t col = 0; col < NUM_COLUMNS; col++) {
+		if (state.col_out[col] >= 0) {
+			WriteColumn(col, output.data[state.col_out[col]], rows, count);
+		}
+	}
+	state.batch_offset += count;
+
+	output.CheckCardinality(count);
 }
 
 static duckdb::TableFunction GetOsmScanFunction() {
