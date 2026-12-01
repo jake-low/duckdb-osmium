@@ -1,0 +1,53 @@
+# name: test/sql/pbf.test
+# description: PBF files give the same results as the equivalent XML file
+# group: [sql]
+
+require osmium
+
+# bainbridge.osm.pbf was converted from bainbridge.osm with `osmium cat`, so
+# every row should match.
+
+statement ok
+CREATE MACRO all_rows(path) AS TABLE
+    SELECT * REPLACE (ST_AsText(geometry) AS geometry) FROM osmium_read(path);
+
+query I
+SELECT count(*) FROM all_rows('test/data/bainbridge.osm.pbf');
+----
+1853
+
+query I
+SELECT count(*) FROM (
+    (FROM all_rows('test/data/bainbridge.osm') EXCEPT ALL FROM all_rows('test/data/bainbridge.osm.pbf'))
+    UNION ALL
+    (FROM all_rows('test/data/bainbridge.osm.pbf') EXCEPT ALL FROM all_rows('test/data/bainbridge.osm'))
+);
+----
+0
+
+# Same thing, with filters that get pushed down into the scan
+query I
+SELECT count(*) FROM (
+    (FROM all_rows('test/data/bainbridge.osm') WHERE kind = 'area' AND tags['building'] IS NOT NULL
+     EXCEPT ALL
+     FROM all_rows('test/data/bainbridge.osm.pbf') WHERE kind = 'area' AND tags['building'] IS NOT NULL)
+    UNION ALL
+    (FROM all_rows('test/data/bainbridge.osm.pbf') WHERE kind = 'area' AND tags['building'] IS NOT NULL
+     EXCEPT ALL
+     FROM all_rows('test/data/bainbridge.osm') WHERE kind = 'area' AND tags['building'] IS NOT NULL)
+);
+----
+0
+
+# The comparisons above would pass if both formats lost the metadata, so check
+# some actual values too.
+query IIIIT
+SELECT version, changeset, uid, timestamp = TIMESTAMPTZ '2025-11-11 16:54:50+00', username
+FROM osmium_read('test/data/bainbridge.osm.pbf') WHERE kind = 'node' AND id = 609984211;
+----
+9	174520808	18290369	true	tobych
+
+query I
+SELECT count(*) FROM 'test/data/bainbridge.osm.pbf';
+----
+1853
