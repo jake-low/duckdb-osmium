@@ -1,0 +1,83 @@
+# name: test/sql/columns.test
+# description: exact column values, and projections of different column subsets and orders
+# group: [sql]
+
+require osmium
+
+# Every column, for one row of each kind (and both rows of a closed way).
+query TTITTITIIITTT
+SELECT kind, type, id, tags::VARCHAR, ST_AsText(geometry), version, timestamp, changeset, uid, username, refs, ref_roles, ref_types
+FROM osmium_read('test/data/geometry.osm') WHERE id IN (1, 100, 102, 200, 201) ORDER BY kind, id;
+----
+area	way	100	{building=yes}	POLYGON ((0 0, 2 0, 2 2, 0 2, 0 0))	1	NULL	NULL	NULL	NULL	NULL	NULL	NULL
+area	relation	200	{type=multipolygon, building=yes}	MULTIPOLYGON (((10 10, 14 10, 14 14, 10 14, 10 10), (11 11, 11 13, 13 13, 13 11, 11 11)))	1	NULL	NULL	NULL	NULL	NULL	NULL	NULL
+line	way	100	{building=yes}	LINESTRING (0 0, 2 0, 2 2, 0 2, 0 0)	1	NULL	NULL	NULL	NULL	NULL	NULL	NULL
+line	way	102	{highway=footway}	LINESTRING (0 0, 2 0)	1	NULL	NULL	NULL	NULL	NULL	NULL	NULL
+node	node	1	{amenity=bench}	POINT (1 1)	1	NULL	NULL	NULL	NULL	NULL	NULL	NULL
+relation	relation	201	{type=route, route=bus}	NULL	1	NULL	NULL	NULL	NULL	[1, 102, 200]	[stop, '', destination]	[node, way, relation]
+
+# Tags are returned in the same order as they appear in the file.
+query T
+SELECT map_keys(tags) FROM osmium_read('test/data/bainbridge.osm') WHERE kind = 'area' AND id = 52384079;
+----
+[access, leisure, name, operator, source]
+
+# Multipolygons are built by a different code path when geometry is projected,
+# so check that their tags come out the same either way.
+query T
+SELECT tags::VARCHAR FROM osmium_read('test/data/geometry.osm') WHERE kind = 'area' AND id = 200;
+----
+{type=multipolygon, building=yes}
+
+query T
+SELECT tags::VARCHAR FROM osmium_read('test/data/geometry.osm') WHERE kind = 'area' AND id = 200 AND geometry IS NOT NULL;
+----
+{type=multipolygon, building=yes}
+
+# Columns can be projected in any order, and more than once.
+query TIIT
+SELECT ref_types, id, id, kind FROM osmium_read('test/data/geometry.osm') WHERE type = 'relation' ORDER BY id;
+----
+NULL	200	200	area
+[node, way, relation]	201	201	relation
+
+query TTT
+SELECT ST_AsText(geometry), tags::VARCHAR, type FROM osmium_read('test/data/geometry.osm') WHERE id = 102;
+----
+LINESTRING (0 0, 2 0)	{highway=footway}	way
+
+query TTITTITIIITTT
+SELECT * FROM osmium_read('test/data/geometry.osm') WHERE id = 999;
+----
+
+# Lots of relations with long member lists in a single chunk
+query IITT
+SELECT id, len(refs), refs[1], ref_roles[1] FROM osmium_read('test/data/bainbridge.osm') WHERE type = 'relation' ORDER BY id;
+----
+1626887	103	48540742	stop
+1626895	3	1626892	(empty)
+1626977	67	48592652	stop
+1626978	67	1323968106	stop
+1626979	76	1327059067	stop
+1626980	3	1626979	(empty)
+1627002	90	1323968106	stop
+1627004	90	48532560	stop
+1627006	2	1627002	(empty)
+1627521	49	48566910	stop
+1627523	74	48566910	stop
+1627524	3	1627522	(empty)
+6553723	132	5921132	(empty)
+19821512	NULL	NULL	NULL
+
+query TIIII
+SELECT kind, count(*), count(refs), count(ref_roles), count(ref_types) FROM osmium_read('test/data/bainbridge.osm') GROUP BY kind ORDER BY kind;
+----
+area	77	0	0	0
+line	304	0	0	0
+node	1459	0	0	0
+relation	13	13	13	13
+
+statement error
+SELECT rowid FROM osmium_read('test/data/geometry.osm');
+----
+<REGEX>:Binder Error.*rowid.*

@@ -1,0 +1,84 @@
+# name: test/sql/settings.test
+# description: the osmium_index_type and osmium_index_path settings
+# group: [sql]
+
+require osmium
+
+query TT
+SELECT current_setting('osmium_index_type'), current_setting('osmium_index_path');
+----
+flex_mem	(empty)
+
+# Geometries built with the default index type, for comparison with the others
+statement ok
+CREATE TABLE expected AS
+SELECT kind, type, id, ST_AsText(geometry) AS wkt FROM osmium_read('test/data/geometry.osm');
+
+query I
+SELECT count(wkt) FROM expected;
+----
+24
+
+# Dense indexes are sized by the largest node ID, so they're only practical to
+# test here because this fixture's IDs are small.
+
+foreach index_type sparse_mem_array sparse_mem_map dense_mem_array dense_file_array
+
+statement ok
+SET osmium_index_type = '${index_type}';
+
+query I
+SELECT count(*) FROM (
+    (SELECT * FROM expected EXCEPT SELECT kind, type, id, ST_AsText(geometry) FROM osmium_read('test/data/geometry.osm'))
+    UNION ALL
+    (SELECT kind, type, id, ST_AsText(geometry) FROM osmium_read('test/data/geometry.osm') EXCEPT SELECT * FROM expected)
+);
+----
+0
+
+endloop
+
+statement ok
+SET osmium_index_type = 'dense_file_array';
+
+statement ok
+SET osmium_index_path = '__TEST_DIR__/nodes.idx';
+
+query I
+SELECT count(*) FROM (
+    (SELECT * FROM expected EXCEPT SELECT kind, type, id, ST_AsText(geometry) FROM osmium_read('test/data/geometry.osm'))
+    UNION ALL
+    (SELECT kind, type, id, ST_AsText(geometry) FROM osmium_read('test/data/geometry.osm') EXCEPT SELECT * FROM expected)
+);
+----
+0
+
+query I
+SELECT count(*) FROM glob('__TEST_DIR__/nodes.idx');
+----
+1
+
+statement ok
+RESET osmium_index_path;
+
+# An unknown index type only causes an error when geometry is projected
+statement ok
+SET osmium_index_type = 'bogus';
+
+statement error
+SELECT geometry FROM osmium_read('test/data/geometry.osm');
+----
+<REGEX>:.*bogus.*
+
+query I
+SELECT count(*) FROM osmium_read('test/data/geometry.osm');
+----
+25
+
+statement ok
+RESET osmium_index_type;
+
+query I
+SELECT count(geometry) FROM osmium_read('test/data/geometry.osm');
+----
+24
