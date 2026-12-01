@@ -687,12 +687,8 @@ static void ProcessBuffer(OsmGlobalState &state, osmium::memory::Buffer &buffer)
 					continue;
 				}
 
-				if (!MatchesTagFilters(area.tags(), state.tag_predicates, state.tag_count_filter)) {
-					// TODO: is this necessary? we already checked in RelationAreaManager::new_relation(),
-					// so I think tags will always match here
-					continue;
-				}
-
+				// no need to check tag filters here: the area has the relation's tags,
+				// which were already checked in RelationAreaManager::new_relation()
 				OsmRow row;
 				row.kind = KIND_AREA;
 				row.type = TYPE_RELATION;
@@ -1553,6 +1549,9 @@ static duckdb::unique_ptr<duckdb::GlobalTableFunctionState> OsmInitGlobal(duckdb
 
 	if (use_mp_manager) {
 		osmium::area::Assembler::config_type assembler_config;
+		// by default the assembler drops the relation's type tag from the area, but
+		// we want the same tags whether or not geometry is projected
+		assembler_config.keep_type_tag = true;
 		state->mp_manager = std::make_unique<RelationAreaManager<osmium::area::Assembler>>(
 		    assembler_config, bind_data.tag_predicates, bind_data.id_filter, bind_data.tag_count_filter);
 
