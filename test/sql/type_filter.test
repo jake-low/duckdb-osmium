@@ -224,6 +224,8 @@ area	12	false
 area	13	true
 line	10	false
 line	11	true
+line	14	true
+line	15	true
 
 # An unrecognized type value is not a valid element type, so it matches nothing.
 

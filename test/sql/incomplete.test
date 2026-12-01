@@ -5,13 +5,23 @@
 require osmium
 
 # Lines that can't be built are returned with NULL geometry:
-#   10  refers to a missing node (not found in the file)
-#   11  a complete line (so geometry is returned)
+#   10  a complete line (so geometry is returned)
+#   11  refers to a missing node (not found in the file)
+#   14  has no nodes at all
+#   15  has only a single node
 query II
 SELECT id, geometry IS NULL FROM osmium_read('test/data/incomplete.osm') WHERE kind = 'line' ORDER BY id;
 ----
 10	false
 11	true
+14	true
+15	true
+
+# Ways with too few nodes are still emitted when geometry isn't projected.
+query I
+SELECT count(*) FROM osmium_read('test/data/incomplete.osm') WHERE kind = 'line';
+----
+4
 
 # Areas that can't be built are returned with NULL geometry:
 #   13  a closed way (non-relation area) referencing a missing node

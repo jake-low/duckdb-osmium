@@ -12,6 +12,8 @@
     way 11        open way referencing missing node 99         -> line (NULL geometry)
     way 12        complete closed way, area=yes                -> area (geometry)
     way 13        closed way, area=yes, missing node 98        -> area (NULL geometry)
+    way 14        way with no nodes at all                     -> line (NULL geometry)
+    way 15        way with a single node                       -> line (NULL geometry)
     relation 30   multipolygon whose member way 20 is missing  -> area (NULL geometry)
     relation 31   boundary relation with no way members        -> area (NULL geometry)
 -->
@@ -59,6 +61,15 @@
     <nd ref="4"/>
     <tag k="area" v="yes"/>
     <tag k="building" v="yes"/>
+  </way>
+
+  <way id="14" version="1">
+    <tag k="highway" v="service"/>
+  </way>
+
+  <way id="15" version="1">
+    <nd ref="2"/>
+    <tag k="highway" v="service"/>
   </way>
 
   <relation id="30" version="1">

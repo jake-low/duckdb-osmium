@@ -756,7 +756,7 @@ static void ProcessBuffer(OsmGlobalState &state, osmium::memory::Buffer &buffer)
 				ResolveWayLocations(*state.cached_index->index, way);
 			}
 
-			bool is_closed = way.is_closed() && way.nodes().size() >= 4;
+			bool is_closed = way.nodes().size() >= 4 && way.is_closed();
 
 			const char *area_tag = way.tags().get_value_by_key("area");
 			bool area_yes = area_tag && std::strcmp(area_tag, "yes") == 0;
