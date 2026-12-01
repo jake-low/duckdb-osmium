@@ -1,27 +1,77 @@
 # name: test/sql/geometry.test
-# description: geometry type verification (requires spatial extension)
+# description: exact geometries for each kind, including polygon winding order
 # group: [sql]
 
 require osmium
 
-require spatial
-
-query IT
-SELECT id, ST_AsText(ST_GeomFromWKB(geometry)) FROM osmium_read('test/data/bainbridge.osm') WHERE kind = 'node' AND id = 609981906;
+query T
+SELECT DISTINCT typeof(geometry) FROM osmium_read('test/data/geometry.osm');
 ----
-609981906	POINT (-122.520835 47.6247077)
+GEOMETRY
 
 query T
-SELECT ST_GeometryType(ST_GeomFromWKB(geometry)) FROM osmium_read('test/data/bainbridge.osm') WHERE kind = 'line' AND id = 5913873;
+SELECT ST_AsText(geometry) FROM osmium_read('test/data/geometry.osm') WHERE kind = 'node' AND id = 1;
 ----
-LINESTRING
+POINT (1 1)
 
 query T
-SELECT ST_GeometryType(ST_GeomFromWKB(geometry)) FROM osmium_read('test/data/bainbridge.osm') WHERE kind = 'area' AND id = 52384079;
+SELECT ST_AsText(geometry) FROM osmium_read('test/data/geometry.osm') WHERE kind = 'line' AND id = 102;
 ----
-POLYGON
+LINESTRING (0 0, 2 0)
+
+# A closed way is emitted as both a line and an area. The line follows the
+# way's node order, whatever its winding.
+query TT
+SELECT id, ST_AsText(geometry) FROM osmium_read('test/data/geometry.osm') WHERE kind = 'line' AND id IN (100, 101) ORDER BY id;
+----
+100	LINESTRING (0 0, 2 0, 2 2, 0 2, 0 0)
+101	LINESTRING (0 0, 0 2, 2 2, 2 0, 0 0)
+
+# Areas always have a CCW exterior ring (the OGC convention), so the CW way 101
+# comes out reversed, and identical to the CCW way 100.
+query TT
+SELECT id, ST_AsText(geometry) FROM osmium_read('test/data/geometry.osm') WHERE kind = 'area' AND id IN (100, 101) ORDER BY id;
+----
+100	POLYGON ((0 0, 2 0, 2 2, 0 2, 0 0))
+101	POLYGON ((0 0, 2 0, 2 2, 0 2, 0 0))
+
+# A closed way with fewer than 4 nodes can't be a polygon, so it's only a line.
+query TT
+SELECT kind, ST_AsText(geometry) FROM osmium_read('test/data/geometry.osm') WHERE id = 103;
+----
+line	LINESTRING (0 0, 2 0, 0 0)
+
+# Multipolygon relations have a CCW outer ring and CW inner rings, regardless of
+# how the member ways are wound (here the outer way is CW and the inner way CCW).
+query T
+SELECT ST_AsText(geometry) FROM osmium_read('test/data/geometry.osm') WHERE kind = 'area' AND type = 'relation' AND id = 200;
+----
+MULTIPOLYGON (((10 10, 14 10, 14 14, 10 14, 10 10), (11 11, 11 13, 13 13, 13 11, 11 11)))
+
+# Other relations have no geometry.
+query I
+SELECT geometry IS NULL FROM osmium_read('test/data/geometry.osm') WHERE kind = 'relation' AND id = 201;
+----
+true
+
+# Geometry from a larger, real file.
 
 query T
-SELECT ST_GeometryType(ST_GeomFromWKB(geometry)) FROM osmium_read('test/data/bainbridge.osm') WHERE kind = 'area' AND id = 19821512 AND geometry IS NOT NULL;
+SELECT ST_AsText(geometry) FROM osmium_read('test/data/bainbridge.osm') WHERE kind = 'node' AND id = 609981906;
 ----
-MULTIPOLYGON
+POINT (-122.520835 47.6247077)
+
+query T
+SELECT ST_AsText(geometry)[:12] FROM osmium_read('test/data/bainbridge.osm') WHERE kind = 'line' AND id = 5913873;
+----
+LINESTRING (
+
+query T
+SELECT ST_AsText(geometry)[:9] FROM osmium_read('test/data/bainbridge.osm') WHERE kind = 'area' AND id = 52384079;
+----
+POLYGON (
+
+query T
+SELECT ST_AsText(geometry)[:14] FROM osmium_read('test/data/bainbridge.osm') WHERE kind = 'area' AND id = 19821512;
+----
+MULTIPOLYGON (

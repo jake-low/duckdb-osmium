@@ -1,0 +1,103 @@
+<?xml version='1.0' encoding='UTF-8'?>
+<!--
+  This fixture file contains synthetic data for testing code paths
+  related to geometry construction.
+
+  Contents, and expected results:
+
+    node 1        tagged node                                  -> point
+    way 100       closed way, wound CCW, no area tag           -> line + area (area keeps node order)
+    way 101       closed way, wound CW, no area tag            -> line + area (area ring is reversed)
+    way 102       open way                                     -> line
+    way 103       closed way with only 3 nodes                 -> line only (too short to be an area)
+    relation 200  multipolygon: CW outer way 110, CCW inner way 111
+                                                               -> area (outer ring CCW, inner ring CW)
+    relation 201  route with a node, a way and a relation member -> relation
+
+  Coordinates in comments below are in (lon, lat) order.
+-->
+<osm version="0.6">
+  <node id="1" version="1" lat="1" lon="1">
+    <tag k="amenity" v="bench"/>
+  </node>
+
+  <!-- corners of a square: (0 0), (2 0), (2 2), (0 2) -->
+  <node id="10" version="1" lat="0" lon="0"/>
+  <node id="11" version="1" lat="0" lon="2"/>
+  <node id="12" version="1" lat="2" lon="2"/>
+  <node id="13" version="1" lat="2" lon="0"/>
+
+  <!-- outer ring of the multipolygon: (10 10), (14 10), (14 14), (10 14) -->
+  <node id="20" version="1" lat="10" lon="10"/>
+  <node id="21" version="1" lat="10" lon="14"/>
+  <node id="22" version="1" lat="14" lon="14"/>
+  <node id="23" version="1" lat="14" lon="10"/>
+
+  <!-- inner ring of the multipolygon: (11 11), (13 11), (13 13), (11 13) -->
+  <node id="30" version="1" lat="11" lon="11"/>
+  <node id="31" version="1" lat="11" lon="13"/>
+  <node id="32" version="1" lat="13" lon="13"/>
+  <node id="33" version="1" lat="13" lon="11"/>
+
+  <way id="100" version="1">
+    <nd ref="10"/>
+    <nd ref="11"/>
+    <nd ref="12"/>
+    <nd ref="13"/>
+    <nd ref="10"/>
+    <tag k="building" v="yes"/>
+  </way>
+
+  <way id="101" version="1">
+    <nd ref="10"/>
+    <nd ref="13"/>
+    <nd ref="12"/>
+    <nd ref="11"/>
+    <nd ref="10"/>
+    <tag k="landuse" v="grass"/>
+  </way>
+
+  <way id="102" version="1">
+    <nd ref="10"/>
+    <nd ref="11"/>
+    <tag k="highway" v="footway"/>
+  </way>
+
+  <way id="103" version="1">
+    <nd ref="10"/>
+    <nd ref="11"/>
+    <nd ref="10"/>
+    <tag k="barrier" v="fence"/>
+  </way>
+
+  <way id="110" version="1">
+    <nd ref="20"/>
+    <nd ref="23"/>
+    <nd ref="22"/>
+    <nd ref="21"/>
+    <nd ref="20"/>
+  </way>
+
+  <way id="111" version="1">
+    <nd ref="30"/>
+    <nd ref="31"/>
+    <nd ref="32"/>
+    <nd ref="33"/>
+    <nd ref="30"/>
+  </way>
+
+  <relation id="200" version="1">
+    <member type="way" ref="110" role="outer"/>
+    <member type="way" ref="111" role="inner"/>
+    <tag k="type" v="multipolygon"/>
+    <tag k="building" v="yes"/>
+  </relation>
+
+  <relation id="201" version="1">
+    <member type="node" ref="1" role="stop"/>
+    <member type="way" ref="102" role=""/>
+    <member type="relation" ref="200" role="destination"/>
+    <tag k="type" v="route"/>
+    <tag k="route" v="bus"/>
+  </relation>
+</osm>
