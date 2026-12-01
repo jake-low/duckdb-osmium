@@ -1,0 +1,233 @@
+# name: test/sql/pushdown.test
+# description: which predicates are pushed down into the scan
+# group: [sql]
+
+require osmium
+
+# If a predicate stops being pushed down, DuckDB evaluates it instead, so
+# queries still return the right rows (just more slowly) and the other tests
+# won't notice. These tests check the query plan: if everything was pushed
+# down, there's no Filter operator.
+
+# kind
+
+query II
+EXPLAIN SELECT id FROM osmium_read('test/data/bainbridge.osm') WHERE kind = 'node';
+----
+physical_plan	<!REGEX>:.*Filter.*
+
+query II
+EXPLAIN SELECT id FROM osmium_read('test/data/bainbridge.osm') WHERE 'node' = kind;
+----
+physical_plan	<!REGEX>:.*Filter.*
+
+query II
+EXPLAIN SELECT id FROM osmium_read('test/data/bainbridge.osm') WHERE kind IN ('node', 'relation');
+----
+physical_plan	<!REGEX>:.*Filter.*
+
+query II
+EXPLAIN SELECT id FROM osmium_read('test/data/bainbridge.osm') WHERE kind = 'node' OR kind = 'relation';
+----
+physical_plan	<!REGEX>:.*Filter.*
+
+# type
+
+query II
+EXPLAIN SELECT id FROM osmium_read('test/data/bainbridge.osm') WHERE type = 'way';
+----
+physical_plan	<!REGEX>:.*Filter.*
+
+query II
+EXPLAIN SELECT id FROM osmium_read('test/data/bainbridge.osm') WHERE type IN ('way', 'relation');
+----
+physical_plan	<!REGEX>:.*Filter.*
+
+# id, including constants of other types that DuckDB casts to BIGINT
+
+query II
+EXPLAIN SELECT id FROM osmium_read('test/data/bainbridge.osm') WHERE id = 609981906;
+----
+physical_plan	<!REGEX>:.*Filter.*
+
+query II
+EXPLAIN SELECT id FROM osmium_read('test/data/bainbridge.osm') WHERE 609981906 = id;
+----
+physical_plan	<!REGEX>:.*Filter.*
+
+query II
+EXPLAIN SELECT id FROM osmium_read('test/data/bainbridge.osm') WHERE id = 609981906::INTEGER;
+----
+physical_plan	<!REGEX>:.*Filter.*
+
+query II
+EXPLAIN SELECT id FROM osmium_read('test/data/bainbridge.osm') WHERE id = '609981906';
+----
+physical_plan	<!REGEX>:.*Filter.*
+
+query II
+EXPLAIN SELECT id FROM osmium_read('test/data/bainbridge.osm') WHERE id IN (609981906, 52384079);
+----
+physical_plan	<!REGEX>:.*Filter.*
+
+query II
+EXPLAIN SELECT id FROM osmium_read('test/data/bainbridge.osm') WHERE id = 609981906 OR id = 52384079;
+----
+physical_plan	<!REGEX>:.*Filter.*
+
+# tags
+
+query II
+EXPLAIN SELECT id FROM osmium_read('test/data/bainbridge.osm') WHERE tags['highway'] IS NOT NULL;
+----
+physical_plan	<!REGEX>:.*Filter.*
+
+query II
+EXPLAIN SELECT id FROM osmium_read('test/data/bainbridge.osm') WHERE tags['highway'] = 'crossing';
+----
+physical_plan	<!REGEX>:.*Filter.*
+
+query II
+EXPLAIN SELECT id FROM osmium_read('test/data/bainbridge.osm') WHERE 'crossing' = tags['highway'];
+----
+physical_plan	<!REGEX>:.*Filter.*
+
+query II
+EXPLAIN SELECT id FROM osmium_read('test/data/bainbridge.osm') WHERE tags['amenity'] IN ('cafe', 'restaurant');
+----
+physical_plan	<!REGEX>:.*Filter.*
+
+query II
+EXPLAIN SELECT id FROM osmium_read('test/data/bainbridge.osm') WHERE tags['highway'] IS NOT NULL OR tags['amenity'] = 'cafe';
+----
+physical_plan	<!REGEX>:.*Filter.*
+
+# cardinality(tags)
+
+query II
+EXPLAIN SELECT id FROM osmium_read('test/data/bainbridge.osm') WHERE cardinality(tags) > 0;
+----
+physical_plan	<!REGEX>:.*Filter.*
+
+query II
+EXPLAIN SELECT id FROM osmium_read('test/data/bainbridge.osm') WHERE 0 < cardinality(tags);
+----
+physical_plan	<!REGEX>:.*Filter.*
+
+query II
+EXPLAIN SELECT id FROM osmium_read('test/data/bainbridge.osm') WHERE cardinality(tags) != 0;
+----
+physical_plan	<!REGEX>:.*Filter.*
+
+# Casts on either side of the comparison don't prevent pushdown
+
+query II
+EXPLAIN SELECT id FROM osmium_read('test/data/bainbridge.osm') WHERE cardinality(tags) > 0::TINYINT;
+----
+physical_plan	<!REGEX>:.*Filter.*
+
+query II
+EXPLAIN SELECT id FROM osmium_read('test/data/bainbridge.osm') WHERE cardinality(tags)::INTEGER > 2;
+----
+physical_plan	<!REGEX>:.*Filter.*
+
+query I
+SELECT count(*) FROM osmium_read('test/data/bainbridge.osm') WHERE cardinality(tags) > 0::TINYINT;
+----
+707
+
+query I
+SELECT count(*) FROM osmium_read('test/data/bainbridge.osm') WHERE cardinality(tags)::INTEGER > 2;
+----
+281
+
+# All of the above in one query
+
+query II
+EXPLAIN SELECT id FROM osmium_read('test/data/bainbridge.osm')
+WHERE kind = 'area' AND type = 'way' AND id IN (52384079, 1456812001) AND tags['leisure'] IS NOT NULL AND cardinality(tags) > 1;
+----
+physical_plan	<!REGEX>:.*Filter.*
+
+# The rest of these predicates can't be pushed down, so DuckDB has to
+# evaluate them.
+
+# a kind that doesn't exist (kinds are case sensitive)
+query II
+EXPLAIN SELECT id FROM osmium_read('test/data/bainbridge.osm') WHERE kind = 'Node';
+----
+physical_plan	<REGEX>:.*Filter.*
+
+query I
+SELECT count(*) FROM osmium_read('test/data/bainbridge.osm') WHERE kind = 'Node';
+----
+0
+
+# a non-integral id
+query II
+EXPLAIN SELECT id FROM osmium_read('test/data/bainbridge.osm') WHERE id = 609981906.0;
+----
+physical_plan	<REGEX>:.*Filter.*
+
+query I
+SELECT count(*) FROM osmium_read('test/data/bainbridge.osm') WHERE id = 609981906.0;
+----
+1
+
+# a range of ids
+query II
+EXPLAIN SELECT id FROM osmium_read('test/data/bainbridge.osm') WHERE id > 5;
+----
+physical_plan	<REGEX>:.*Filter.*
+
+# a non-integral tag count
+query II
+EXPLAIN SELECT id FROM osmium_read('test/data/bainbridge.osm') WHERE cardinality(tags) > 2.5;
+----
+physical_plan	<REGEX>:.*Filter.*
+
+query I
+SELECT count(*) FROM osmium_read('test/data/bainbridge.osm') WHERE cardinality(tags) > 2.5;
+----
+281
+
+# a negative tag count
+query II
+EXPLAIN SELECT id FROM osmium_read('test/data/bainbridge.osm') WHERE cardinality(tags) > -1;
+----
+physical_plan	<REGEX>:.*Filter.*
+
+query I
+SELECT count(*) FROM osmium_read('test/data/bainbridge.osm') WHERE cardinality(tags) > -1;
+----
+1853
+
+# a tag count that isn't a contiguous range
+query II
+EXPLAIN SELECT id FROM osmium_read('test/data/bainbridge.osm') WHERE cardinality(tags) != 1;
+----
+physical_plan	<REGEX>:.*Filter.*
+
+query I
+SELECT count(*) FROM osmium_read('test/data/bainbridge.osm') WHERE cardinality(tags) != 1;
+----
+1598
+
+# a range of tag counts (DuckDB combines the two bounds into a BETWEEN before
+# offering it to the scan)
+# FIXME: support pushing down BETWEEN
+query II
+EXPLAIN SELECT id FROM osmium_read('test/data/bainbridge.osm') WHERE cardinality(tags) >= 1 AND cardinality(tags) <= 2;
+----
+physical_plan	<REGEX>:.*Filter.*
+
+query I
+SELECT count(*) FROM osmium_read('test/data/bainbridge.osm') WHERE cardinality(tags) >= 1 AND cardinality(tags) <= 2;
+----
+426
+
+# a negated tag predicate
+query II
+EXPLAIN SELECT id FROM osmium_read('test/data/bainbridge.osm') WHERE tags['highway'] IS NULL;
+----
+physical_plan	<REGEX>:.*Filter.*
