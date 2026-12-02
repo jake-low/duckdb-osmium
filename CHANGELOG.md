@@ -1,5 +1,20 @@
 # Changelog
 
+## v0.6.0
+
+Released 2026-12-01.
+
+- Add support for DuckDB v2.0.0
+- Implement predicate pushdown for type and id columns
+- Remove an unnecessary copy when constructing geometries
+- Skip reading medatata from PBF elements unless it's needed by the query
+- Don't materialize refs/ref_types/ref_roles when they aren't projected
+- Emit untagged nodes too
+- Add pushdown support for cardinality(tags) > 0 and similar predicates
+- Fix multipolygon rows omitting type tag when geometry is projected
+- Fix UB memory access when checking ways with zero nodes
+- Expand test coverage (geometry tests, large file tests, PBF format tests)
+
 ## v0.5.2
 
 Released 2026-08-14.
