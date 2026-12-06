@@ -1337,6 +1337,46 @@ static bool TryExtractTagPredicateOr(const duckdb::Expression &expr, const duckd
 	return true;
 }
 
+// Try to extract a disjunction of tag predicates that `expr` implies. The result may
+// be weaker than `expr`, i.e. it is only a necessary but not a sufficient condition.
+// DuckDB must still apply the original filter to the rows we return at the end.
+static bool TryExtractImpliedTagGroup(const duckdb::Expression &expr, const duckdb::LogicalGet &get,
+                                      duckdb::TableIndex table_index, std::vector<TagPredicate> &group) {
+	TagPredicate pred;
+	if (TryExtractTagPredicate(expr, get, table_index, pred)) {
+		group = {std::move(pred)};
+		return true;
+	}
+
+	auto type = expr.GetExpressionType();
+	if (type == duckdb::ExpressionType::CONJUNCTION_OR) {
+		std::vector<TagPredicate> result;
+		for (const auto &child : expr.Cast<duckdb::BoundConjunctionExpression>().GetChildren()) {
+			std::vector<TagPredicate> sub;
+			if (!TryExtractImpliedTagGroup(*child, get, table_index, sub)) {
+				return false;
+			}
+			result.insert(result.end(), std::make_move_iterator(sub.begin()), std::make_move_iterator(sub.end()));
+		}
+		group = std::move(result);
+		return true;
+	}
+	if (type == duckdb::ExpressionType::CONJUNCTION_AND) {
+		// a conjunctive AND implies each of its children; we pick the one with the fewest
+		// extracted terms as a heuristic for the one that will be most selective
+		bool found = false;
+		for (const auto &child : expr.Cast<duckdb::BoundConjunctionExpression>().GetChildren()) {
+			std::vector<TagPredicate> sub;
+			if (TryExtractImpliedTagGroup(*child, get, table_index, sub) && (!found || sub.size() < group.size())) {
+				group = std::move(sub);
+				found = true;
+			}
+		}
+		return found;
+	}
+	return false;
+}
+
 // Strip any casts off an expression. Comparing cardinality(tags) (a UBIGINT)
 // against an integer literal can leave a cast on either side of the expr.
 static const duckdb::Expression &UnwrapCasts(const duckdb::Expression &expr) {
@@ -1523,11 +1563,26 @@ static void OsmComplexFilterPushdown(duckdb::ClientContext &context, duckdb::Log
 			}
 		}
 
+		// As a fallback, determine a weaker tag condition that the filter implies,
+		// and push that, keeping the filter so DuckDB applies it exactly to the
+		// rows we return at the end.
+		if (!consumed) {
+			std::vector<TagPredicate> group;
+			if (TryExtractImpliedTagGroup(*filters[i], get, get.table_index, group)) {
+				auto &groups = bind_data.tag_predicates;
+				if (std::find(groups.begin(), groups.end(), group) == groups.end()) {
+					groups.push_back(std::move(group));
+				}
+			}
+		}
+
 		if (consumed) {
-			// Remove the filter: our pushdown is exact, so DuckDB doesn't
-			// need to re-evaluate it. This also allows the column pruning
-			// optimizer to eliminate columns referenced only by these filters
-			// (e.g. the tags column for count(*) queries with tag predicates).
+			// If we were able to extract an exact predicate to push down,
+			// then we "consume" the filter, so DuckDB doesn't have to waste
+			// time re-evaluating it on the rows we return later. This also
+			// also allows the column pruning optimizer to eliminate columns
+			// referenced only by these filters (e.g. the tags column for
+			// count(*) queries with tag predicates).
 			filters.erase(filters.begin() + i);
 		} else {
 			i++;

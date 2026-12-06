@@ -1,0 +1,85 @@
+# name: test/sql/superset_pushdown.test
+# description: partial pushdown of tag filters the scan can't evaluate exactly
+# group: [sql]
+
+require osmium
+
+# Some filters can't be pushed into the scan as is; for example:
+#
+#   tags['a'] IS NOT NULL OR (tags['b'] IS NOT NULL AND tags['b'] != 'x')
+#
+# but they still imply a simpler condition that can be (above, a or b not null).
+# The scan uses that to skip elements that can't match, and the original filter
+# is left in the plan (not consumed) so DuckDB still applies it exactly as
+# a post-filtering step.
+
+# plans: Filter stays and the scan shows the extracted group
+
+query II
+EXPLAIN (FORMAT json) SELECT id FROM osmium_read('test/data/bainbridge.osm') WHERE (kind = 'node' OR kind = 'area') AND (tags['amenity'] IS NOT NULL OR tags['shop'] IS NOT NULL OR (tags['historic'] IS NOT NULL AND tags['historic'] != 'yes' AND tags['historic'] != 'no'));
+----
+physical_plan	<REGEX>:.*"name": "FILTER".*"Tag Filters": "\(tags\['amenity'\] IS NOT NULL OR tags\['shop'\] IS NOT NULL OR tags\['historic'\] IS NOT NULL\)".*
+
+query II
+EXPLAIN (FORMAT json) SELECT id FROM osmium_read('test/data/bainbridge.osm') WHERE tags['name'] IS NOT NULL AND (tags['amenity'] = 'cafe' OR (tags['highway'] = 'crossing' AND tags['surface'] != 'asphalt'));
+----
+physical_plan	<REGEX>:.*"name": "FILTER".*"Tag Filters": "tags\['name'\] IS NOT NULL AND \(tags\['amenity'\] = 'cafe' OR tags\['highway'\] = 'crossing'\)".*
+
+# an AND contributes its smallest implied group
+query II
+EXPLAIN (FORMAT json) SELECT id FROM osmium_read('test/data/bainbridge.osm') WHERE ((tags['amenity'] = 'cafe' OR tags['shop'] IS NOT NULL) AND tags['highway'] = 'service' AND tags['b'] != 'x') OR tags['name'] IS NOT NULL;
+----
+physical_plan	<REGEX>:.*"name": "FILTER".*"Tag Filters": "\(tags\['highway'\] = 'service' OR tags\['name'\] IS NOT NULL\)".*
+
+# these imply no tag condition, so pushing anything would drop matching rows
+
+query II
+EXPLAIN (FORMAT json) SELECT id FROM osmium_read('test/data/bainbridge.osm') WHERE tags['amenity'] IS NOT NULL OR kind = 'node';
+----
+physical_plan	<!REGEX>:.*Tag Filters.*
+
+query II
+EXPLAIN (FORMAT json) SELECT id FROM osmium_read('test/data/bainbridge.osm') WHERE NOT (tags['amenity'] IS NOT NULL);
+----
+physical_plan	<!REGEX>:.*Tag Filters.*
+
+query II
+EXPLAIN (FORMAT json) SELECT id FROM osmium_read('test/data/bainbridge.osm') WHERE tags['amenity'] IS NULL OR tags['shop'] IS NOT NULL;
+----
+physical_plan	<!REGEX>:.*Tag Filters.*
+
+# results match DuckDB evaluating the filter itself (and aren't vacuously empty)
+
+statement ok
+CREATE TABLE t AS SELECT kind, type, id, tags, geometry IS NOT NULL AS has_geom FROM osmium_read('test/data/bainbridge.osm');
+
+query I
+SELECT (SELECT list((kind, type, id, geometry IS NOT NULL) ORDER BY kind, type, id) FROM osmium_read('test/data/bainbridge.osm')
+        WHERE (kind = 'node' OR kind = 'area') AND (tags['amenity'] IS NOT NULL OR tags['shop'] IS NOT NULL OR (tags['historic'] IS NOT NULL AND tags['historic'] != 'yes' AND tags['historic'] != 'no')))
+     = (SELECT list((kind, type, id, has_geom) ORDER BY kind, type, id) FROM t
+        WHERE (kind = 'node' OR kind = 'area') AND (tags['amenity'] IS NOT NULL OR tags['shop'] IS NOT NULL OR (tags['historic'] IS NOT NULL AND tags['historic'] != 'yes' AND tags['historic'] != 'no')))
+   AND (SELECT count(*) FROM t
+        WHERE (kind = 'node' OR kind = 'area') AND (tags['amenity'] IS NOT NULL OR tags['shop'] IS NOT NULL OR (tags['historic'] IS NOT NULL AND tags['historic'] != 'yes' AND tags['historic'] != 'no'))) > 0;
+----
+true
+
+query I
+SELECT (SELECT list((kind, type, id, geometry IS NOT NULL) ORDER BY kind, type, id) FROM osmium_read('test/data/bainbridge.osm')
+        WHERE tags['name'] IS NOT NULL AND (tags['amenity'] = 'cafe' OR (tags['highway'] = 'crossing' AND tags['surface'] != 'asphalt')))
+     = (SELECT list((kind, type, id, has_geom) ORDER BY kind, type, id) FROM t
+        WHERE tags['name'] IS NOT NULL AND (tags['amenity'] = 'cafe' OR (tags['highway'] = 'crossing' AND tags['surface'] != 'asphalt')))
+   AND (SELECT count(*) FROM t
+        WHERE tags['name'] IS NOT NULL AND (tags['amenity'] = 'cafe' OR (tags['highway'] = 'crossing' AND tags['surface'] != 'asphalt'))) > 0;
+----
+true
+
+# multipolygon relations go through the relation manager, which also applies the pushed groups
+query I
+SELECT (SELECT list((kind, type, id, geometry IS NOT NULL) ORDER BY kind, type, id) FROM osmium_read('test/data/bainbridge.osm')
+        WHERE kind = 'area' AND (tags['type'] = 'multipolygon' AND tags['building'] != 'x' OR tags['landuse'] IS NOT NULL))
+     = (SELECT list((kind, type, id, has_geom) ORDER BY kind, type, id) FROM t
+        WHERE kind = 'area' AND (tags['type'] = 'multipolygon' AND tags['building'] != 'x' OR tags['landuse'] IS NOT NULL))
+   AND (SELECT count(*) FROM t
+        WHERE kind = 'area' AND type = 'relation' AND (tags['type'] = 'multipolygon' AND tags['building'] != 'x' OR tags['landuse'] IS NOT NULL)) > 0;
+----
+true
