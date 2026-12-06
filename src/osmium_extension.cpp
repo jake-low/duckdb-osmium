@@ -1844,10 +1844,119 @@ static void OsmScan(duckdb::ClientContext &context, duckdb::TableFunctionInput &
 	output.CheckCardinality(count);
 }
 
+static std::string JoinNames(const char *const *names, const bool *allowed, size_t n) {
+	std::string out;
+	for (size_t i = 0; i < n; i++) {
+		if (allowed[i]) {
+			out += (out.empty() ? "" : ", ") + std::string(names[i]);
+		}
+	}
+	return out.empty() ? "none" : out;
+}
+
+static std::string SqlQuote(const std::string &s) {
+	std::string out = "'";
+	for (char c : s) {
+		out += c;
+		if (c == '\'') {
+			out += c;
+		}
+	}
+	return out + "'";
+}
+
+static std::string TagPredicateToString(const TagPredicate &p) {
+	std::string lhs = "tags[" + SqlQuote(p.key) + "]";
+	if (p.values.empty()) {
+		return lhs + " IS NOT NULL";
+	}
+	std::vector<std::string> values(p.values.begin(), p.values.end());
+	std::sort(values.begin(), values.end());
+	if (values.size() == 1) {
+		return lhs + " = " + SqlQuote(values[0]);
+	}
+	std::string out = lhs + " IN (";
+	for (size_t i = 0; i < values.size(); i++) {
+		out += (i ? ", " : "") + SqlQuote(values[i]);
+	}
+	return out + ")";
+}
+
+static std::string TagFiltersToString(const std::vector<std::vector<TagPredicate>> &groups) {
+	std::string out;
+	for (const auto &group : groups) {
+		std::string g;
+		for (const auto &p : group) {
+			g += (g.empty() ? "" : " OR ") + TagPredicateToString(p);
+		}
+		out += (out.empty() ? "" : " AND ") + (group.size() > 1 ? "(" + g + ")" : g);
+	}
+	return out;
+}
+
+static std::string IdsToString(const IdFilter &f) {
+	if (f.ids.empty()) {
+		return "none";
+	}
+	std::vector<int64_t> ids(f.ids.begin(), f.ids.end());
+	std::sort(ids.begin(), ids.end());
+	std::string out;
+	for (size_t i = 0; i < ids.size() && i < 10; i++) {
+		out += (i ? ", " : "") + std::to_string(ids[i]);
+	}
+	if (ids.size() > 10) {
+		out += ", ... (" + std::to_string(ids.size()) + " total)";
+	}
+	return out;
+}
+
+static std::string TagCountToString(const TagCountFilter &f) {
+	if (f.None()) {
+		return "none";
+	}
+	std::string lhs = "cardinality(tags)";
+	if (f.min == f.max) {
+		return lhs + " = " + std::to_string(f.min);
+	}
+	if (f.max == std::numeric_limits<uint64_t>::max()) {
+		return lhs + " >= " + std::to_string(f.min);
+	}
+	if (f.min == 0) {
+		return lhs + " <= " + std::to_string(f.max);
+	}
+	return lhs + " BETWEEN " + std::to_string(f.min) + " AND " + std::to_string(f.max);
+}
+
+static duckdb::InsertionOrderPreservingMap<std::string> OsmToString(duckdb::TableFunctionToStringInput &input) {
+	auto &bd = input.bind_data->Cast<OsmBindData>();
+	duckdb::InsertionOrderPreservingMap<std::string> result;
+	result["Function"] = "OSMIUM_READ";
+
+	const bool kinds[] = {bd.kind_filter.nodes, bd.kind_filter.lines, bd.kind_filter.areas, bd.kind_filter.relations};
+	if (!(kinds[0] && kinds[1] && kinds[2] && kinds[3])) {
+		result["Kinds"] = JoinNames(KIND_NAMES, kinds, 4);
+	}
+	const bool types[] = {bd.type_filter.nodes, bd.type_filter.ways, bd.type_filter.relations};
+	if (!(types[0] && types[1] && types[2])) {
+		result["Types"] = JoinNames(TYPE_NAMES, types, 3);
+	}
+	if (bd.id_filter.active) {
+		result["IDs"] = IdsToString(bd.id_filter);
+	}
+	if (!bd.tag_predicates.empty()) {
+		result["Tag Filters"] = TagFiltersToString(bd.tag_predicates);
+	}
+	if (!bd.tag_count_filter.Unbounded()) {
+		result["Tag Count"] = TagCountToString(bd.tag_count_filter);
+	}
+	return result;
+}
+
 static duckdb::TableFunction GetOsmScanFunction() {
 	duckdb::TableFunction func("osmium_read", {duckdb::LogicalType::VARCHAR}, OsmScan, OsmBind, OsmInitGlobal);
 	func.projection_pushdown = true;
 	func.pushdown_complex_filter = OsmComplexFilterPushdown;
+	func.to_string = OsmToString;
 	func.serialize = OsmSerialize;
 	func.deserialize = OsmDeserialize;
 	return func;

@@ -1,0 +1,37 @@
+# name: test/sql/explain.test
+# description: EXPLAIN output shows the filters pushed down into the scan
+# group: [sql]
+
+require osmium
+
+# JSON format keeps each entry on one line, so the regexes don't have to
+# deal with the box renderer wrapping long values.
+
+# no filters, just a simple projection
+
+query II
+EXPLAIN (FORMAT json) SELECT id FROM osmium_read('test/data/bainbridge.osm');
+----
+physical_plan	<REGEX>:.*"Function": "OSMIUM_READ",\s*"Projections".*
+
+# kitchen sink
+
+query II
+EXPLAIN (FORMAT json) SELECT id FROM osmium_read('test/data/bainbridge.osm')
+WHERE kind = 'line' AND type = 'way' AND id IN (2, 1) AND tags['highway'] = 'service' AND cardinality(tags) > 1;
+----
+physical_plan	<REGEX>:.*"Kinds": "line",\s*"Types": "way",\s*"IDs": "1, 2",\s*"Tag Filters": "tags\['highway'\] = 'service'",\s*"Tag Count": "cardinality\(tags\) >= 2".*
+
+# check that OR groups are parenthesized and IN values are sorted
+
+query II
+EXPLAIN (FORMAT json) SELECT id FROM osmium_read('test/data/bainbridge.osm') WHERE tags['name'] = 'a' AND (tags['b'] = 'x' OR tags['c'] IN ('z', 'y'));
+----
+physical_plan	<REGEX>:.*"Tag Filters": "\(tags\['b'\] = 'x' OR tags\['c'\] IN \('y', 'z'\)\) AND tags\['name'\] = 'a'".*
+
+# check that long ID lists are truncated
+
+query II
+EXPLAIN (FORMAT json) SELECT id FROM osmium_read('test/data/bainbridge.osm') WHERE id IN (1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12);
+----
+physical_plan	<REGEX>:.*"IDs": "1, 2, 3, 4, 5, 6, 7, 8, 9, 10, \.\.\. \(12 total\)".*
