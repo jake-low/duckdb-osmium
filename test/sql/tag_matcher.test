@@ -1,0 +1,93 @@
+# name: test/sql/tag_matcher.test
+# description: evaluation of pushed-down tag filters with several groups and keys
+# group: [sql]
+
+require osmium
+
+# Several AND'ed groups, each with several OR'd keys
+query I
+SELECT id FROM osmium_read('test/data/tagmatch.osm')
+WHERE kind = 'node'
+  AND (tags['amenity'] IS NOT NULL OR tags['shop'] = 'bakery')
+  AND (tags['name'] IN ('A', 'C') OR tags['shop'] IS NOT NULL)
+ORDER BY id;
+----
+1
+2
+3
+
+query I
+SELECT id FROM osmium_read('test/data/tagmatch.osm')
+WHERE kind = 'node'
+  AND (tags['amenity'] = 'bench' OR tags['shop'] = 'bakery')
+  AND (tags['name'] IN ('A', 'C') OR tags['shop'] IS NOT NULL)
+ORDER BY id;
+----
+2
+3
+
+# Same key in two predicates of one group
+query I
+SELECT id FROM osmium_read('test/data/tagmatch.osm')
+WHERE kind = 'node' AND (tags['amenity'] = 'cafe' OR tags['amenity'] = 'bench' OR tags['shop'] = 'bakery')
+ORDER BY id;
+----
+1
+2
+3
+5
+
+# Same key in different groups
+query I
+SELECT id FROM osmium_read('test/data/tagmatch.osm')
+WHERE kind = 'node' AND tags['amenity'] IS NOT NULL AND (tags['amenity'] = 'bench' OR tags['name'] = 'A')
+ORDER BY id;
+----
+1
+3
+
+# Nothing matches
+query I
+SELECT count(*) FROM osmium_read('test/data/tagmatch.osm')
+WHERE tags['highway'] IS NOT NULL OR tags['leisure'] IS NOT NULL OR tags['tourism'] = 'x';
+----
+0
+
+# Untagged elements never match a tag filter
+query I
+SELECT count(*) FROM osmium_read('test/data/tagmatch.osm') WHERE id = 4 AND tags['amenity'] IS NOT NULL;
+----
+0
+
+# Areas from multipolygon relations (assembled by the multipolygon manager)
+query IT
+SELECT id, ST_AsText(geometry) FROM osmium_read('test/data/tagmatch.osm')
+WHERE kind = 'area' AND type = 'relation' AND (tags['building'] = 'yes' OR tags['landuse'] IS NOT NULL) AND tags['name'] IN ('R', 'X')
+----
+200	MULTIPOLYGON (((0 0, 2 0, 2 2, 0 2, 0 0)))
+
+query I
+SELECT count(*) FROM osmium_read('test/data/tagmatch.osm')
+WHERE kind = 'area' AND type = 'relation' AND tags['name'] = 'W';
+----
+0
+
+query II
+SELECT type, id FROM osmium_read('test/data/tagmatch.osm')
+WHERE kind = 'area' AND (tags['building'] IS NOT NULL OR tags['landuse'] IS NOT NULL) AND tags['name'] IS NOT NULL
+ORDER BY type, id;
+----
+relation	200
+way	100
+
+# With a duplicate key, the first occurrence is the one that is tested
+query I
+SELECT id FROM osmium_read('test/data/tagmatch.osm') WHERE kind = 'node' AND tags['amenity'] = 'cafe' ORDER BY id;
+----
+1
+5
+
+query I
+SELECT id FROM osmium_read('test/data/tagmatch.osm') WHERE kind = 'node' AND tags['amenity'] = 'bench' ORDER BY id;
+----
+3

@@ -46,6 +46,9 @@
 #include <cstring>
 #include <functional>
 #include <limits>
+#include <memory>
+#include <string_view>
+#include <unordered_map>
 
 enum OsmKind : uint8_t { KIND_NODE = 0, KIND_LINE = 1, KIND_AREA = 2, KIND_RELATION = 3 };
 enum OsmType : uint8_t { TYPE_NODE = 0, TYPE_WAY = 1, TYPE_RELATION = 2 };
@@ -226,43 +229,81 @@ static constexpr idx_t COL_REF_ROLES = 11;
 static constexpr idx_t COL_REF_TYPES = 12;
 static constexpr idx_t NUM_COLUMNS = 13;
 
-// Check whether an element's tags satisfy a single (non-conjunctive) predicate
-static bool MatchesTagPredicate(const osmium::TagList &tags, const TagPredicate &pred) {
-	const char *val = tags.get_value_by_key(pred.key.c_str());
-	if (!val) {
-		return false;
-	}
-	return pred.values.empty() || pred.values.count(val);
-}
-
-// Check whether an element's tags satisfy all pushed-down predicates.
+// Evaluates pushed-down tag predicates against an element's tags.
 //
 // Predicates are stored in conjunctive normal form: the terms in the outer
-// vector are ANDed and the terms in each inner vectors are ORed. For example:
+// vector are ANDed and the terms in each inner vector are ORed. For example:
 // A AND (B OR C) -> [[A], [B, C]]
-static bool MatchesTagPredicates(const osmium::TagList &tags, const std::vector<std::vector<TagPredicate>> &groups) {
-	for (const auto &group : groups) {
-		bool any = false;
-		for (const auto &pred : group) {
-			if (MatchesTagPredicate(tags, pred)) {
-				any = true;
-				break;
+//
+// Each distinct key gets a slot. Matching walks the element's tag list once to
+// fill the slots, then evaluates the groups against them, so the cost is
+// O(tags + predicates) no matter how many keys are filtered on.
+//
+// Copying this class is disallowed because it would invalidate the string_views
+// in m_key_slots (which point to strings in m_groups' predicates).
+class TagMatcher {
+	std::vector<std::vector<TagPredicate>> m_groups;
+	std::vector<std::vector<uint32_t>> m_slots; // parallel to m_groups
+	std::unordered_map<std::string_view, uint32_t> m_key_slots;
+
+	// scratch space to store the value found for each slot during Matches()
+	std::vector<const char *> m_values;
+
+public:
+	TagMatcher() = default;
+
+	explicit TagMatcher(std::vector<std::vector<TagPredicate>> groups) : m_groups(std::move(groups)) {
+		for (const auto &group : m_groups) {
+			auto &group_slots = m_slots.emplace_back();
+			for (const auto &pred : group) {
+				auto it = m_key_slots.emplace(pred.key, m_key_slots.size()).first;
+				group_slots.push_back(it->second);
 			}
 		}
-		if (!any) {
+		m_values.resize(m_key_slots.size());
+	}
+
+	TagMatcher(const TagMatcher &) = delete;
+	TagMatcher &operator=(const TagMatcher &) = delete;
+	TagMatcher(TagMatcher &&) = default;
+	TagMatcher &operator=(TagMatcher &&) = default;
+
+	bool Matches(const osmium::TagList &tags) {
+		if (m_groups.empty()) {
+			return true;
+		}
+		if (tags.empty()) {
 			return false;
 		}
+
+		std::fill(m_values.begin(), m_values.end(), nullptr);
+		for (const auto &tag : tags) {
+			auto it = m_key_slots.find(tag.key());
+			if (it != m_key_slots.end() && !m_values[it->second]) {
+				m_values[it->second] = tag.value();
+			}
+		}
+
+		for (size_t i = 0; i < m_groups.size(); i++) {
+			bool any = false;
+			for (size_t j = 0; j < m_groups[i].size() && !any; j++) {
+				const char *val = m_values[m_slots[i][j]];
+				any = val && (m_groups[i][j].values.empty() || m_groups[i][j].values.count(val));
+			}
+			if (!any) {
+				return false;
+			}
+		}
+		return true;
 	}
-	return true;
-}
+};
 
 // Check an element's tags against every pushed-down filter on the tags column.
-static bool MatchesTagFilters(const osmium::TagList &tags, const std::vector<std::vector<TagPredicate>> &groups,
-                              const TagCountFilter &counts) {
+static bool MatchesTagFilters(const osmium::TagList &tags, TagMatcher &matcher, const TagCountFilter &counts) {
 	// NOTE: order here is intentional; checking counts first is the fastest way to
 	// reject untagged nodes (which make up a large fraction of most OSM PBF files)
 	// when a tag predicate is used.
-	return counts.Matches(tags) && MatchesTagPredicates(tags, groups);
+	return counts.Matches(tags) && matcher.Matches(tags);
 }
 
 template <typename TAssembler>
@@ -270,14 +311,14 @@ class RelationAreaManager
     : public osmium::relations::RelationsManager<RelationAreaManager<TAssembler>, false, true, false> {
 	using assembler_config_type = typename TAssembler::config_type;
 	assembler_config_type m_assembler_config;
-	std::vector<std::vector<TagPredicate>> m_predicates;
+	mutable TagMatcher m_tag_matcher;
 	IdFilter m_ids;
 	TagCountFilter m_tag_counts;
 
 public:
 	explicit RelationAreaManager(assembler_config_type config, std::vector<std::vector<TagPredicate>> predicates = {},
 	                             IdFilter ids = {}, TagCountFilter tag_counts = {})
-	    : m_assembler_config(std::move(config)), m_predicates(std::move(predicates)), m_ids(std::move(ids)),
+	    : m_assembler_config(std::move(config)), m_tag_matcher(std::move(predicates)), m_ids(std::move(ids)),
 	      m_tag_counts(tag_counts) {
 	}
 
@@ -296,7 +337,7 @@ public:
 		if (std::strcmp(type, "multipolygon") != 0 && std::strcmp(type, "boundary") != 0) {
 			return false;
 		}
-		return MatchesTagFilters(relation.tags(), m_predicates, m_tag_counts);
+		return MatchesTagFilters(relation.tags(), m_tag_matcher, m_tag_counts);
 	}
 
 	void complete_relation(const osmium::Relation &relation) {
@@ -576,7 +617,7 @@ struct OsmGlobalState : public duckdb::GlobalTableFunctionState {
 	KindFilter kind_filter;
 	TypeFilter type_filter;
 	IdFilter id_filter;
-	std::vector<std::vector<TagPredicate>> tag_predicates;
+	TagMatcher tag_matcher;
 	TagCountFilter tag_count_filter;
 
 	// Column mapping: schema column index -> output vector index (-1 if not projected)
@@ -667,7 +708,7 @@ static void ProcessBuffer(OsmGlobalState &state, osmium::memory::Buffer &buffer)
 	auto &filter = state.kind_filter;
 	auto &types = state.type_filter;
 	auto &ids = state.id_filter;
-	auto &preds = state.tag_predicates;
+	auto &matcher = state.tag_matcher;
 	auto &tag_counts = state.tag_count_filter;
 	auto &batch = state.current_batch;
 
@@ -719,7 +760,7 @@ static void ProcessBuffer(OsmGlobalState &state, osmium::memory::Buffer &buffer)
 			if (!ids.Matches(node.id())) {
 				continue;
 			}
-			if (!MatchesTagFilters(node.tags(), preds, tag_counts)) {
+			if (!MatchesTagFilters(node.tags(), matcher, tag_counts)) {
 				continue;
 			}
 			OsmRow row;
@@ -748,7 +789,7 @@ static void ProcessBuffer(OsmGlobalState &state, osmium::memory::Buffer &buffer)
 			if (!ids.Matches(way.id())) {
 				continue;
 			}
-			if (!MatchesTagFilters(way.tags(), preds, tag_counts)) {
+			if (!MatchesTagFilters(way.tags(), matcher, tag_counts)) {
 				continue;
 			}
 
@@ -847,7 +888,7 @@ static void ProcessBuffer(OsmGlobalState &state, osmium::memory::Buffer &buffer)
 				if (state.needs_geometry || !filter.areas) {
 					continue;
 				}
-				if (!MatchesTagFilters(relation.tags(), preds, tag_counts)) {
+				if (!MatchesTagFilters(relation.tags(), matcher, tag_counts)) {
 					continue;
 				}
 				OsmRow row;
@@ -867,7 +908,7 @@ static void ProcessBuffer(OsmGlobalState &state, osmium::memory::Buffer &buffer)
 			if (!filter.relations) {
 				continue;
 			}
-			if (!MatchesTagFilters(relation.tags(), preds, tag_counts)) {
+			if (!MatchesTagFilters(relation.tags(), matcher, tag_counts)) {
 				continue;
 			}
 
@@ -1503,7 +1544,7 @@ static duckdb::unique_ptr<duckdb::GlobalTableFunctionState> OsmInitGlobal(duckdb
 	state->kind_filter = bind_data.kind_filter;
 	state->type_filter = bind_data.type_filter;
 	state->id_filter = bind_data.id_filter;
-	state->tag_predicates = bind_data.tag_predicates;
+	state->tag_matcher = TagMatcher(bind_data.tag_predicates);
 	state->tag_count_filter = bind_data.tag_count_filter;
 
 	// Determine which columns are projected
@@ -1556,7 +1597,7 @@ static duckdb::unique_ptr<duckdb::GlobalTableFunctionState> OsmInitGlobal(duckdb
 		    assembler_config, bind_data.tag_predicates, bind_data.id_filter, bind_data.tag_count_filter);
 
 		// Read relations, feed them to the MP manager (which filters
-		// using MatchesTagPredicates internally), and collect member way IDs
+		// using MatchesTagFilters internally), and collect member way IDs
 		// so the selective resolver knows which ways need locations.
 		osmium::io::Reader rel_reader {bind_data.file_path, osmium::osm_entity_bits::relation, read_metadata};
 		while (osmium::memory::Buffer buffer = rel_reader.read()) {
