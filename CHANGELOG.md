@@ -1,5 +1,18 @@
 # Changelog
 
+## v0.6.1
+
+Released 2026-12-10.
+
+- Push down weaker superset conditions for tag filters that can't be applied
+  exactly, allowing rows that can't possibly match the filter to be skipped
+  (improving performance). DuckDB still applies the original filter to the
+  returned rows in these cases, so the results are always correct.
+- Match tag predicates against an element's tags in a single pass, instead of
+  one pass per tag key.
+- Add custom `EXPLAIN` output showing the filters pushed into the scan (kinds,
+  types, IDs, tag filters, tag count).
+
 ## v0.6.0
 
 Released 2026-12-01.
